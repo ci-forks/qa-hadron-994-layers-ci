@@ -227,3 +227,4 @@ RUN kver=$(cat /boot/kernel-release) && depmod "${kver}" && \
 3. Add an updatecli config under `updatecli.d/myapp.yaml` to track upstream releases. The autobumper picks up every manifest in that directory.
 
 The releases page auto-discovers layers from `docker-bake.hcl`, so no site edits are needed.
+qa-b
