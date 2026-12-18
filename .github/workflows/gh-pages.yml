@@ -1,0 +1,135 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    # Note: the `paths:` filter below applies to tag pushes too, so a `v*` tag
+    # that points at an existing commit (touching none of the filtered paths)
+    # will NOT trigger this workflow. That's intentional: tag manifests are
+    # regenerated on every main build (eventual consistency), so new tags
+    # appear on the next main rebuild. The `tags:` trigger only fires
+    # immediately when a tag push also touches one of the filtered paths.
+    tags:
+      - 'v*'
+    paths:
+      - 'docs/**'
+      - 'Dockerfile'
+      - 'updatecli.d/**'
+      - 'hack/gen-components.sh'
+      - 'hack/gen-snapshot.sh'
+      - 'hack/gen-external.sh'
+      - 'layers/site/**'
+      - 'layers/docker-bake.hcl'
+      - 'layers/kernels.yaml'
+      - 'hack/components-template.html'
+      - '.github/workflows/gh-pages.yml'
+  # Rebuild on a schedule so external firmware/layers snapshots (fetched by
+  # hack/gen-external.sh during the build) stay fresh even when nothing in this
+  # repo changes. Every 2 hours keeps data at most ~2h stale.
+  schedule:
+    - cron: '0 */2 * * *'
+  # A layers build that published something is in the catalog right away, not
+  # after the next schedule. It checks out the default branch and reads nothing
+  # of the triggering run.
+  workflow_run:  # zizmor: ignore[dangerous-triggers] checks out the default branch, never the triggering run's code, and reads nothing of the run
+    workflows:
+      - Build and push layer images
+    types:
+      - completed
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  # The catalog of the layers reads the versions of their packages.
+  packages: read
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment-retry.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Setup Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Install dependencies
+        working-directory: ./docs
+        run: npm ci
+
+      - name: Generate component snapshots
+        run: ./hack/gen-snapshot.sh
+
+      # The catalog of the published layers, built here from the layer
+      # packages and the layers directory, instead of being fetched from the
+      # page of hadron-layers. It is served as /layers/releases.json, the file
+      # Kairos reads as its default extension catalog, next to the index page
+      # of the layers (/layers/), and the components page lists its layers from it. It is built from what is published, so the
+      # schedule keeps it fresh. When it fails (a token that cannot read the
+      # packages), the page of hadron-layers is used as before.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the layers catalog
+        continue-on-error: true
+        working-directory: ./layers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p ../docs/static/layers
+          ruby scripts/kernels.rb override
+          ./site/build-data.sh ../docs/static/layers/releases.json
+          cp site/index.html ../docs/static/layers/index.html
+
+      - name: Fetch firmware + layers snapshots
+        run: ./hack/gen-external.sh
+
+      - name: Build with Docusaurus
+        working-directory: ./docs
+        run: npm run build
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ./docs/build
+
+      # deploy-pages sometimes lists 0 artifacts right after the upload
+      # finalized ("No artifacts named github-pages were found"), a race in the
+      # artifacts API. Wait and try once more before failing the run.
+      - name: Deploy to GitHub Pages
+        id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+      - name: Wait before retrying the deploy
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+
+      - name: Deploy to GitHub Pages (retry)
+        id: deployment-retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
